@@ -1,4 +1,43 @@
+# Python virtual environments
 .venv/
+.venv-isaac/
+venv/
+env/
+
+# Python cache
 __pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# IDE
+.vscode/
+.idea/
+
+# Training outputs
 runs/
-*.pyc
+checkpoints/
+outputs/
+logs/
+datasets/
+
+# Model weights
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+
+# Generated datasets
+*.h5
+*.hdf5
+
+# Environment variables
+.env
+
+# Archives
+*.zip
+
+# Operating system
+.DS_Store
+Thumbs.db

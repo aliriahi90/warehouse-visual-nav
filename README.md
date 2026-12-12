@@ -26,3 +26,14 @@ Pin Isaac Sim/Lab versions after checking GPU/OS compatibility. Build differenti
 
 ## Interview framing
 Describe this as an independent prototype inspired by industrial navigation stacks. Distinguish implemented experiments from planned work and simulation results from actual employer or production results.
+
+## Isaac Lab backend — milestone 1A
+
+The original lightweight CLI is unchanged. With the separately installed Isaac Sim 5.1 / Isaac Lab 2.3 environment active, run from the repository root:
+
+```powershell
+python -m scripts.test_warehouse --headless
+python -m scripts.test_warehouse
+```
+
+The scene uses a centered 30 x 20 m floor, boundary walls and solid rack collision envelopes with 2.5 m inter-row aisles. Rack envelopes are placeholders, not detailed shelf meshes. Robot, sensors, planning and training integration are subsequent milestones. The new code has been syntax checked but not executed in Isaac Sim by the authoring environment.
