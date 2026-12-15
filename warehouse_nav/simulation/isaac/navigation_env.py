@@ -9,9 +9,11 @@ from .controller import wheel_targets
 from .sensors import make_sensors, scan_static
 
 class WarehouseNavEnv(gym.Env):
-    def __init__(self, device='cuda:0', render=False, rack_usd=None):
+    def __init__(self, device='cuda:0', render=False, rack_usd=None, max_steps=1200):
         self.sim=sim_utils.SimulationContext(sim_utils.SimulationCfg(dt=1/60,device=device))
         self.render_gui=render
+        self.max_steps=int(max_steps)
+        if self.max_steps<1: raise ValueError("max_steps must be positive")
         self.racks=build_warehouse(rack_usd=rack_usd)
         self.obstacles=self.racks+[(0,10,30,.2),(0,-10,30,.2),(15,0,.2,20),(-15,0,.2,20)]
         self.robot=spawn_robot(); self.camera,self.contact=make_sensors()
@@ -40,11 +42,23 @@ class WarehouseNavEnv(gym.Env):
         return {'rgb':rgb,'depth':depth,'state':state}
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed); self.steps=0
-        root=self.robot.data.default_root_state.clone(); self.robot.write_root_pose_to_sim(root[:,:7]); self.robot.write_root_velocity_to_sim(root[:,7:]); self.robot.write_joint_state_to_sim(self.robot.data.default_joint_pos.clone(),self.robot.data.default_joint_vel.clone()); self.robot.reset(); self.camera.reset(); self.contact.reset()
+        root=self.robot.data.default_root_state.clone()
+        options=options or {}
+        if "goal" in options:
+            self.goal=np.asarray(options["goal"],dtype=float).copy()
+        if "start" in options:
+            x,y,yaw=np.asarray(options["start"],dtype=float)
+            if not np.isfinite([x,y,yaw]).all(): raise ValueError("Invalid start pose")
+            if any(abs(x-cx)<=l/2+.43 and abs(y-cy)<=w/2+.43 for cx,cy,l,w in self.obstacles):
+                raise ValueError("Start too close to obstacle")
+            root[0,0:2]=root.new_tensor([x,y])
+            root[0,3:7]=root.new_tensor([np.cos(yaw/2),0.,0.,np.sin(yaw/2)])
+            root[:,7:]=0
+        self.robot.write_root_pose_to_sim(root[:,:7]); self.robot.write_root_velocity_to_sim(root[:,7:]); self.robot.write_joint_state_to_sim(self.robot.data.default_joint_pos.clone(),self.robot.data.default_joint_vel.clone()); self.robot.reset(); self.camera.reset(); self.contact.reset()
         for _ in range(5): self._tick(0,0)
         self.prev=float(np.linalg.norm(self.goal-self.pose()[:2])); return self._obs(),{}
     def step(self, action):
         v,w=np.clip(action,-1,1)*[1.2,1.5]; force=self._tick(v,w); self.steps+=1
         pose=self.pose(); distance=float(np.linalg.norm(self.goal-pose[:2])); collision=force>100.; success=distance<.35
         reward=5*(self.prev-distance)-.01-5*collision+10*success; self.prev=distance
-        return self._obs(),float(reward),bool(collision or success),self.steps>=500,{'pose':pose,'lidar':scan_static(pose,self.obstacles),'collision':collision,'success':success,'contact_force':force}
+        return self._obs(),float(reward),bool(collision or success),bool(self.steps>=self.max_steps and not (collision or success)),{'pose':pose,'lidar':scan_static(pose,self.obstacles),'collision':collision,'success':success,'contact_force':force}

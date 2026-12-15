@@ -1,0 +1,42 @@
+seed: 300
+episodes: 100
+max_steps: 1200
+control_hz: 10
+
+scenario_sampling:
+  straight_navigation: 0.25
+  intersection_turns: 0.30
+  long_complex_routes: 0.20
+  heading_recovery: 0.25
+
+initialization:
+  random_start: true
+  random_heading: true
+  minimum_goal_distance: 5.0
+  obstacle_clearance: 0.6
+
+perturbations:
+  enabled: true
+  probability_per_episode: 0.30
+  angular_action_noise_std: 0.15
+  linear_action_noise_std: 0.10
+  duration_steps: 5
+
+stagnation:
+  enabled: true
+  window_seconds: 5.0
+  min_displacement: 0.15
+  min_rotation: 0.30
+  max_recovery_attempts: 3
+
+sampling:
+  prioritized_fraction: 0.70
+  exponent: 1.0
+  action_horizon: 10
+
+dataset:
+  preserve_failed_episodes: true
+  record_expert_actions: true
+  record_executed_actions: true
+  record_recovery_events: true
+  output: data/expert_diverse_v3.h5

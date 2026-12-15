@@ -10,6 +10,11 @@ def scan_points(scan):
 def choose(goal,velocity,scan,dt=.1):
     """Body-frame waypoint and scan; return SI command and diagnostics."""
     pts=scan_points(scan); v,w=velocity
+    v=max(0.,float(v)); w=float(w)
+    # Align before translating when the waypoint is far off-axis.
+    bearing=float(np.arctan2(goal[1],goal[0]))
+    if abs(bearing)>.65 and np.linalg.norm(goal)>.15 and (not len(pts) or np.linalg.norm(pts,axis=1).min()>.48):
+        return np.array([0.,np.clip(2*bearing,-1.5,1.5)]), {"blocked":False,"aligning":True}
     vs=np.linspace(np.clip(v-.8*dt,0,1.2),np.clip(v+.8*dt,0,1.2),7)
     ws=np.linspace(np.clip(w-3*dt,-1.5,1.5),np.clip(w+3*dt,-1.5,1.5),11)
     V,W=np.meshgrid(vs,ws); V=V.ravel(); W=W.ravel()
@@ -26,10 +31,13 @@ def choose(goal,velocity,scan,dt=.1):
     i=np.argmin(np.where(safe,score,np.inf)); return np.array([V[i],W[i]]),{'blocked':False,'clearance':float(clearance[i])}
 
 class Expert:
-    def __init__(self,path): self.path=np.asarray(path); self.index=0
-    def action(self,pose,velocity,scan):
+    def __init__(self,path): self.path=np.asarray(path); self.index=0; self.lookahead=.8
+    def waypoint(self,pose):
         p=pose[:2]; remaining=self.path[self.index:]; self.index+=int(np.argmin(np.linalg.norm(remaining-p,axis=1)))
         j=self.index
         while j<len(self.path)-1 and np.linalg.norm(self.path[j]-p)<.8: j+=1
-        d=self.path[j]-p; c,s=np.cos(pose[2]),np.sin(pose[2]); goal=np.array([c*d[0]+s*d[1],-s*d[0]+c*d[1]])
-        cmd,info=choose(goal,velocity,scan); info['waypoint']=self.path[j].tolist(); return cmd/np.array([1.2,1.5]),info
+        return self.path[j]
+    def action(self,pose,velocity,scan):
+        p=pose[:2]; waypoint=self.waypoint(pose)
+        d=waypoint-p; c,s=np.cos(pose[2]),np.sin(pose[2]); goal=np.array([c*d[0]+s*d[1],-s*d[0]+c*d[1]])
+        cmd,info=choose(goal,velocity,scan); info['waypoint']=waypoint.tolist(); return cmd/np.array([1.2,1.5]),info
