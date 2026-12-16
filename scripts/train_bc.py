@@ -18,6 +18,7 @@ def main():
     p.add_argument("--sampling",choices=["uniform","prioritized"],default="uniform")
     p.add_argument("--collection-config");p.add_argument("--rho",type=float);p.add_argument("--exponent",type=float)
     p.add_argument("--samples-per-epoch",type=int);p.add_argument("--include-failed",action="store_true")
+    p.add_argument("--extra-expert-data",action="append",default=[],help="Additional expert HDF5, train-only; repeat for multiple files")
     p.add_argument("--dagger-data",action="append",default=[],help="Additional train-only DAgger files; repeat for multiple rounds")
     p.add_argument("--dagger-fraction",type=float,default=.3)
     p.add_argument("--init-checkpoint",help="Initialize model weights, with a fresh optimizer")
@@ -31,11 +32,12 @@ def main():
     exponent=a.exponent if a.exponent is not None else sampling.get("exponent",1.)
     if min(horizon,a.epochs,a.batch)<1 or (a.samples_per_epoch is not None and a.samples_per_epoch<1):
         p.error("horizon, epochs, batch and sample budget must be positive")
+    if a.dagger_data and a.extra_expert_data:p.error("Train extra expert and DAgger sources separately in this version")
     if a.dagger_data and (horizon!=1 or not 0<a.dagger_fraction<1):p.error("DAgger requires horizon=1 and fraction in (0,1)")
     if not 0<=rho<=1 or exponent<0:p.error("Invalid sampling parameters")
     torch.manual_seed(a.seed);device="cuda" if torch.cuda.is_available() else "cpu"
     cfg=dict(backbone=a.backbone,head=a.head,horizon=horizon)
-    train_data=Sequences(a.data,"train",horizon,a.split_seed,a.include_failed)
+    train_data=Sequences(a.data,"train",horizon,a.split_seed,a.include_failed,a.extra_expert_data)
     val_data=Sequences(a.data,"val",horizon,a.split_seed)
     n=a.samples_per_epoch or len(train_data)
     training_set=train_data;dagger_meta={}
@@ -62,7 +64,7 @@ def main():
     metadata=dict(data=a.data,sampling=a.sampling,rho=rho,exponent=exponent,seed=a.seed,split_seed=a.split_seed,
                   include_failed=a.include_failed,train_episodes=train_data.episode_keys,val_episodes=val_data.episode_keys,
                   train_windows=len(train_data),val_windows=len(val_data),samples_per_epoch=n,effective_sample_size=ess)
-    metadata.update(dagger_meta,init_checkpoint=a.init_checkpoint)
+    metadata.update(dagger_meta,init_checkpoint=a.init_checkpoint,extra_expert_data=a.extra_expert_data)
     print(json.dumps(metadata,indent=2),flush=True)
     m=Policy(**cfg).to(device)
     if a.init_checkpoint:

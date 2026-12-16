@@ -40,7 +40,9 @@ class Policy(nn.Module):
             mu,lv=self.posterior(torch.cat([c[:,0],a.flatten(1)],1)).chunk(2,1); lv=lv.clamp(-10,5); z=mu+torch.randn_like(mu)*(lv*.5).exp(); return F.l1_loss(self.decode(c,z=z).tanh(),a)+.01*(-.5*(1+lv-mu.square()-lv.exp()).mean())
         return F.mse_loss(self.decode(c).tanh(),a)
     def sample(self,rgb,depth,state,steps=8):
-        c=self.context(rgb,depth,state); b=len(rgb)
+        return self.sample_from_context(self.context(rgb,depth,state),steps)
+    def sample_from_context(self,c,steps=8):
+        b=len(c)
         if self.head=='flow':
             x=torch.randn(b,self.horizon,2,device=c.device)
             for i in range(steps): x=x+self.decode(c,x,c.new_full((b,),i/steps))/steps

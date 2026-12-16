@@ -7,15 +7,18 @@ from .warehouse_scene import build_warehouse
 from .robot import spawn_robot
 from .controller import wheel_targets
 from .sensors import make_sensors, scan_static
+from warehouse_nav.simulation.scene_spec import SceneSpec
 
 class WarehouseNavEnv(gym.Env):
-    def __init__(self, device='cuda:0', render=False, rack_usd=None, max_steps=1200):
+    def __init__(self, device='cuda:0', render=False, rack_usd=None, max_steps=1200, scene_spec=None):
         self.sim=sim_utils.SimulationContext(sim_utils.SimulationCfg(dt=1/60,device=device))
         self.render_gui=render
         self.max_steps=int(max_steps)
         if self.max_steps<1: raise ValueError("max_steps must be positive")
-        self.racks=build_warehouse(rack_usd=rack_usd)
-        self.obstacles=self.racks+[(0,10,30,.2),(0,-10,30,.2),(15,0,.2,20),(-15,0,.2,20)]
+        self.scene_spec=scene_spec or SceneSpec()
+        self.racks=build_warehouse(rack_usd=rack_usd,scene_spec=self.scene_spec)
+        self.obstacles=self.scene_spec.actual()
+        self.planning_obstacles=self.scene_spec.planning()
         self.robot=spawn_robot(); self.camera,self.contact=make_sensors()
         self.sim.set_camera_view(eye=(24,24,25),target=(0,0,0)); self.sim.reset()
         self.ids=[self.robot.find_joints(n)[0][0] for n in ['left_wheel_joint','right_wheel_joint']]

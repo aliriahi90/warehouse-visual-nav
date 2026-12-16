@@ -1,15 +1,18 @@
-"""Matched held-out start/goal/heading scenarios; expert or raw student, no noise."""
+"""Matched closed-loop scenarios, scene stress tests and raw BC/PPO evaluation."""
 import argparse
 from isaaclab.app import AppLauncher
+from warehouse_nav.simulation.scene_spec import SceneSpec,add_scene_args,scene_from_args,sample_scene_scenario
 
 def main():
     p=argparse.ArgumentParser();p.add_argument("--config",default="configs/collection_v3.yaml")
-    p.add_argument("--policy",choices=["expert_v2","expert_v3","bc"],required=True)
-    p.add_argument("--checkpoint");p.add_argument("--episodes",type=int,default=20)
+    p.add_argument("--policy",choices=["expert_v2","expert_v3","bc","ppo"],required=True)
+    p.add_argument("--checkpoint");p.add_argument("--ppo-checkpoint");p.add_argument("--sensor-mode",choices=["full","rgb-missing","depth-missing","both-missing"],default="full");p.add_argument("--episodes",type=int,default=20)
     p.add_argument("--seed",type=int,default=10000);p.add_argument("--max-steps",type=int,default=1200)
     p.add_argument("--output",required=True);p.add_argument("--rack-usd")
-    AppLauncher.add_app_launcher_args(p);a=p.parse_args()
-    if a.policy=="bc" and not a.checkpoint:p.error("--checkpoint required for bc")
+    add_scene_args(p);AppLauncher.add_app_launcher_args(p);a=p.parse_args()
+    scene=scene_from_args(a)
+    if a.policy in ("bc","ppo") and not a.checkpoint:p.error("--checkpoint required for bc/ppo")
+    if a.policy=="ppo" and not a.ppo_checkpoint:p.error("--ppo-checkpoint required for ppo")
     if min(a.episodes,a.max_steps)<1:p.error("positive episodes and max steps required")
     a.enable_cameras=True;app=AppLauncher(a).app
     try:
@@ -28,21 +31,34 @@ def main():
         from warehouse_nav.simulation.isaac.navigation_env import WarehouseNavEnv
         from warehouse_nav.simulation.isaac.sensors import scan_static
         cfg=read_config(a.config);init=cfg["initialization"];st=cfg["stagnation"]
-        env=WarehouseNavEnv(a.device,not a.headless,a.rack_usd,max_steps=a.max_steps)
-        grid=Grid(env.obstacles,inflation=init["obstacle_clearance"])
+        env=WarehouseNavEnv(a.device,not a.headless,a.rack_usd,max_steps=a.max_steps,scene_spec=scene)
         scenarios=schedule(cfg["scenario_sampling"],a.episodes,a.seed);rows=[]
         manifest=dict(seed=a.seed,episodes=a.episodes,max_steps=a.max_steps,rack_usd=a.rack_usd,
                       initialization=init,scenario_sampling=cfg["scenario_sampling"],stagnation=st,obstacles=env.obstacles,
                       control_hz=cfg["control_hz"])
+        # Preserve exact legacy hash for default scene, allowing comparison with existing pilot.
+        if scene!=SceneSpec() or a.challenge_only:
+            manifest.update(scene=scene.metadata(),challenge_only=a.challenge_only)
         scenario_hash=hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest()
         if a.policy=="bc":
             from warehouse_nav.models.policy import Policy
             ck=torch.load(a.checkpoint,map_location=a.device,weights_only=True)
             model=Policy(**ck["config"]).to(a.device);model.load_state_dict(ck["model"]);model.eval()
+        elif a.policy=="ppo":
+            from stable_baselines3 import PPO
+            from warehouse_nav.rl.residual import FrozenBC
+            from warehouse_nav.rl.common import compose_action
+            ppo_path=Path(a.ppo_checkpoint)
+            if ppo_path.suffix!=".zip":ppo_path=Path(str(ppo_path)+".zip")
+            ppo_meta=json.loads(ppo_path.with_suffix(".meta.json").read_text())
+            if ppo_meta.get("version")!="residual-ppo-v2":raise ValueError("Expected PPO v2 metadata")
+            base=FrozenBC(a.checkpoint,a.device)
+            if base.sha!=ppo_meta["base_sha256"] or base.dim!=ppo_meta["feature_dim"]:raise ValueError("PPO base checkpoint mismatch")
+            ppo=PPO.load(str(ppo_path),device="cpu")
         for i,name in enumerate(scenarios):
             if not app.is_running():break
             seed=a.seed+i;torch.manual_seed(seed)
-            scenario=ScenarioSampler(grid,seed,init["minimum_goal_distance"],init["random_start"],init["random_heading"]).sample(name)
+            scenario=sample_scene_scenario(scene,seed,name,init,a.challenge_only)
             obs,_=env.reset(seed=seed,options={"start":[*scenario.start,scenario.yaw],"goal":scenario.goal})
             pose=env.pose();start=pose.copy();scan=scan_static(pose,env.obstacles)
             q=QualityConfig(control_hz=10,**{k:v for k,v in st.items() if k!="enabled"})
@@ -52,12 +68,21 @@ def main():
             for k in range(a.max_steps):
                 if not app.is_running():outcome="interrupted";break
                 t=time.perf_counter()
+                policy_obs=obs
+                if a.sensor_mode!="full" and a.policy in ("bc","ppo"):
+                    policy_obs=dict(obs)
+                    if a.sensor_mode in ("rgb-missing","both-missing"):policy_obs["rgb"]=np.zeros_like(obs["rgb"])
+                    if a.sensor_mode in ("depth-missing","both-missing"):policy_obs["depth"]=np.full_like(obs["depth"],20.)
                 if a.policy=="bc":
                     # The global planner supplies local waypoints; no expert
                     # action or LiDAR input is used by the student policy.
                     state=relative_state(pose,tracker.waypoint(pose),obs["state"][2:])
                     with torch.inference_mode():
-                        action=model.sample(*(torch.as_tensor(x,device=a.device).unsqueeze(0) for x in (obs["rgb"],obs["depth"],state)))[0,0].cpu().numpy()
+                        action=model.sample(*(torch.as_tensor(x,device=a.device).unsqueeze(0) for x in (policy_obs["rgb"],policy_obs["depth"],state)))[0,0].cpu().numpy()
+                elif a.policy=="ppo":
+                    features,base_action=base.features(policy_obs,pose,tracker)
+                    proposal,_=ppo.predict(features,deterministic=True)
+                    action=compose_action(base_action,proposal,ppo_meta["mode"],ppo_meta["scale"])
                 else:action,_=tracker.action(pose,obs["state"][2:],scan)
                 latency.append(time.perf_counter()-t);actions.append(action.tolist())
                 obs,_,done,trunc,info=env.step(action);new=info["pose"]
@@ -78,7 +103,7 @@ def main():
             rows.append(row);print({k:v for k,v in row.items() if k not in ("trajectory","commands")},flush=True)
             out=Path(a.output);out.parent.mkdir(parents=True,exist_ok=True)
             out.write_text(json.dumps(dict(policy=a.policy,checkpoint=a.checkpoint,seed=a.seed,
-                requested_episodes=a.episodes,scenario_hash=scenario_hash,manifest=manifest,counts=dict(Counter(r["outcome"] for r in rows)),episodes=rows),indent=2))
+                requested_episodes=a.episodes,ppo_checkpoint=a.ppo_checkpoint,sensor_mode=a.sensor_mode,scenario_hash=scenario_hash,manifest=manifest,counts=dict(Counter(r["outcome"] for r in rows)),episodes=rows),indent=2))
             if outcome=="interrupted":break
     finally:app.close()
 if __name__=="__main__":main()
