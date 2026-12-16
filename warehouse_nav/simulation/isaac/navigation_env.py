@@ -20,11 +20,15 @@ class WarehouseNavEnv(gym.Env):
         self.obstacles=self.scene_spec.actual()
         self.planning_obstacles=self.scene_spec.planning()
         self.robot=spawn_robot(); self.camera,self.contact=make_sensors()
+        self._spawn_extra_assets()
         self.sim.set_camera_view(eye=(24,24,25),target=(0,0,0)); self.sim.reset()
         self.ids=[self.robot.find_joints(n)[0][0] for n in ['left_wheel_joint','right_wheel_joint']]
         self.action_space=gym.spaces.Box(-1,1,(2,),np.float32)
         self.observation_space=gym.spaces.Dict({'rgb':gym.spaces.Box(0,255,(224,224,3),np.uint8),'depth':gym.spaces.Box(0,20,(224,224,1),np.float32),'state':gym.spaces.Box(-np.inf,np.inf,(4,),np.float32)})
         self.goal=np.array([-12.,5.]); self.steps=0
+    def _spawn_extra_assets(self):
+        """Optional extension hook, called before the first simulation reset."""
+        pass
     def pose(self):
         p=self.robot.data.root_pos_w[0].cpu().numpy(); w,x,y,z=self.robot.data.root_quat_w[0].cpu().numpy()
         return np.array([p[0],p[1],np.arctan2(2*(w*z+x*y),1-2*(y*y+z*z))])
