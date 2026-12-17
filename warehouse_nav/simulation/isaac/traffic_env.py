@@ -1,4 +1,4 @@
-"""Physical scripted kinematic traffic in Isaac Lab; measurements are privileged proxies."""
+"""Collision-enabled dynamic traffic; the robot's original physics is unchanged."""
 import numpy as np
 import torch
 import isaaclab.sim as sim_utils
@@ -7,70 +7,80 @@ from .navigation_env import WarehouseNavEnv
 from .controller import wheel_targets
 from .sensors import scan_static
 from warehouse_nav.simulation.dynamic_traffic import ACTOR_SIDE,ACTOR_HEIGHT,Track
+from warehouse_nav.simulation.traffic_motion import ACTOR_MASS,velocity_command,projected_box_extent
 
 class TrafficEnv(WarehouseNavEnv):
     PHYSICS_DT=1/60
     CONTROL_DT=.1
+    ACTOR_Z=ACTOR_HEIGHT/2+.025
+    ACTOR_MODEL="dynamic-bounded-velocity-v2"
 
-    def __init__(self,*args,**kwargs):
+    def __init__(self,device="cuda:0",*args,**kwargs):
         self.track=None;self.traffic_time=0.;self.freeze_traffic=True
-        super().__init__(*args,**kwargs)
-        self.actor_indices=torch.zeros(1,dtype=torch.int32,device=self.sim.device)
-        view=self.actor.root_physx_view
-        if not callable(getattr(view,"set_kinematic_targets",None)):
-            raise RuntimeError("Isaac physics backend lacks set_kinematic_targets; no teleport fallback.")
-        self.actor_xy=self._read_actor()
+        print(f"[traffic] Constructing {device} PhysX scene with velocity-controlled actor...",flush=True)
+        super().__init__(device,*args,**kwargs)
+        print("[traffic] Scene and sensor initialization complete.",flush=True)
+        self.actor_transform=self._read_actor()
+        self.actor_xy=self.actor_transform[:2].copy()
         self.actor_velocity=np.zeros(2)
         self.max_tracking_error=0.
+        self.max_nonterminal_tracking_error=0.
 
     def _spawn_extra_assets(self):
         self.actor=RigidObject(RigidObjectCfg(
             prim_path="/World/TrafficActor",
             spawn=sim_utils.CuboidCfg(
                 size=(ACTOR_SIDE,ACTOR_SIDE,ACTOR_HEIGHT),
-                rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True,disable_gravity=True),
-                mass_props=sim_utils.MassPropertiesCfg(mass=50.),
+                rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                    kinematic_enabled=False,disable_gravity=True,
+                    linear_damping=0.,angular_damping=0.),
+                mass_props=sim_utils.MassPropertiesCfg(mass=ACTOR_MASS),
                 collision_props=sim_utils.CollisionPropertiesCfg(),
                 visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(.9,.18,.08))),
-            init_state=RigidObjectCfg.InitialStateCfg(pos=(0.,8.65,ACTOR_HEIGHT/2+.025))))
-
-    def _target(self,xy):
-        # Tensor view expects x,y,z,qx,qy,qz,qw in world coordinates.
-        return torch.tensor([[float(xy[0]),float(xy[1]),ACTOR_HEIGHT/2+.025,0.,0.,0.,1.]],
-                            dtype=torch.float32,device=self.sim.device)
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(0.,8.65,self.ACTOR_Z))))
 
     def _read_actor(self):
-        transforms=self.actor.root_physx_view.get_transforms()
-        return transforms[0,:2].detach().cpu().numpy().astype(float,copy=True)
+        # Raw PhysX transforms: xyz followed by xyzw.
+        return self.actor.root_physx_view.get_transforms()[0].detach().cpu().numpy().astype(float,copy=True)
 
-    def _kinematic_target(self,xy):
-        self.actor.root_physx_view.set_kinematic_targets(self._target(xy),self.actor_indices)
+    def _drive_actor(self,xy):
+        current=self._read_actor()
+        command=velocity_command(current,xy,self.ACTOR_Z,self.PHYSICS_DT,self.track.speed)
+        self.actor.write_root_velocity_to_sim(torch.as_tensor(command,device=self.sim.device).unsqueeze(0))
 
     def reset(self,*,seed=None,options=None):
         options=dict(options or {})
         track=options.pop("traffic",None)
         if not isinstance(track,Track):raise ValueError("TrafficEnv reset requires a Track")
         self.track=track;self.traffic_time=0.;self.freeze_traffic=True
-        self.max_tracking_error=0.
-        # Reset teleport is allowed only before warm-up, not during rollout.
-        pose=self._target(track.position(0))
-        # Isaac Lab high-level pose API expects w,x,y,z.
-        pose=pose[:,[0,1,2,6,3,4,5]]
+        self.max_tracking_error=0.;self.max_nonterminal_tracking_error=0.
+        # Pose reset only between episodes; never teleport during a rollout.
+        xy=track.position(0)
+        pose=torch.tensor([[*xy,self.ACTOR_Z,1.,0.,0.,0.]],dtype=torch.float32,device=self.sim.device)
+        print("[traffic] Resetting actor pose and velocity...",flush=True)
         self.actor.write_root_pose_to_sim(pose)
+        self.actor.write_root_velocity_to_sim(torch.zeros((1,6),device=self.sim.device))
         self.actor.reset()
-        self._kinematic_target(track.position(0))
+        print("[traffic] Warming up robot, actor and camera...",flush=True)
         obs,info=super().reset(seed=seed,options=options)
-        self.actor_xy=self._read_actor()
+        self.actor_transform=self._read_actor()
+        self.actor_xy=self.actor_transform[:2].copy()
         self.actor_velocity=np.zeros(2)
-        self._validate_tracking()
+        self._validate_tracking(False)
         self.freeze_traffic=False
+        print("[traffic] Reset and actor tracking check complete.",flush=True)
         return obs,self.traffic_info()
 
-    def _validate_tracking(self):
-        error=float(np.linalg.norm(self.actor_xy-self.track.position(self.traffic_time)))
+    def _validate_tracking(self,terminal_collision):
+        error=float(np.linalg.norm(self.actor_transform[:3]-np.r_[self.track.position(self.traffic_time),self.ACTOR_Z]))
+        if not np.isfinite(error):raise RuntimeError("Non-finite actor tracking error")
         self.max_tracking_error=max(self.max_tracking_error,error)
-        if not np.isfinite(error) or error>.08:
-            raise RuntimeError(f"Physical actor tracking error {error:.3f}m; refusing invalid rollout")
+        # A terminal, measured collision may physically move the actor.
+        # Keep that measurement rather than invalidating or erasing the collision.
+        if not terminal_collision:
+            self.max_nonterminal_tracking_error=max(self.max_nonterminal_tracking_error,error)
+            if error>.08:
+                raise RuntimeError(f"Physical actor tracking error {error:.3f}m without terminal collision; refusing invalid rollout")
 
     def _tick(self,v,w):
         target=torch.tensor(wheel_targets(v,w),device=self.sim.device).unsqueeze(0)
@@ -78,7 +88,7 @@ class TrafficEnv(WarehouseNavEnv):
         peak=0.
         for i in range(6):
             if not self.freeze_traffic:self.traffic_time+=self.PHYSICS_DT
-            self._kinematic_target(self.track.position(self.traffic_time))
+            self._drive_actor(self.track.position(self.traffic_time))
             self.robot.write_data_to_sim()
             self.sim.step(render=self.render_gui or i==5)
             self.robot.update(self.PHYSICS_DT);self.contact.update(self.PHYSICS_DT);self.camera.update(self.PHYSICS_DT)
@@ -89,16 +99,19 @@ class TrafficEnv(WarehouseNavEnv):
     def traffic_info(self):
         pose=self.pose()
         static=scan_static(pose,self.obstacles)
-        moving=[(*self.actor_xy,ACTOR_SIDE,ACTOR_SIDE)]
+        extent=projected_box_extent(self.actor_transform,ACTOR_SIDE,ACTOR_HEIGHT)
+        moving=[(*self.actor_xy,*extent)]
         return dict(static_lidar=static,lidar=scan_static(pose,self.obstacles+moving),
                     actor_xy=self.actor_xy.copy(),actor_velocity=self.actor_velocity.copy(),
-                    traffic_time=self.traffic_time,max_tracking_error=self.max_tracking_error)
+                    traffic_time=self.traffic_time,max_tracking_error=self.max_tracking_error,
+                    max_nonterminal_tracking_error=self.max_nonterminal_tracking_error)
 
     def step(self,action):
         previous=self.actor_xy.copy()
         obs,reward,done,trunc,info=super().step(action)
-        self.actor_xy=self._read_actor()
+        self.actor_transform=self._read_actor()
+        self.actor_xy=self.actor_transform[:2].copy()
         self.actor_velocity=(self.actor_xy-previous)/self.CONTROL_DT
-        self._validate_tracking()
+        self._validate_tracking(done and info["collision"])
         info.update(self.traffic_info())
         return obs,reward,done,trunc,info

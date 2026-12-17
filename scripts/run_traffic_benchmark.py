@@ -5,6 +5,8 @@ from pathlib import Path
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--checkpoint",action="append",default=None);p.add_argument("--calibration",default="runs/flow_uncertainty_calibration.json")
+    p.add_argument("--policy-device",default="cuda:0",help="Learned model device")
+    p.add_argument("--physics-device",default="cuda:0",help="Isaac Lab physics device; CUDA is recommended")
     p.add_argument("--samples",type=int,default=6);p.add_argument("--flow-steps",type=int,default=8)
     p.add_argument("--episodes",type=int,default=3);p.add_argument("--seed",type=int,default=41000)
     p.add_argument("--types",nargs="+",choices=["crossing","oncoming","slow_lead"],default=["crossing","oncoming","slow_lead"])
@@ -22,7 +24,14 @@ def main():
             if not Path(x).is_file():raise FileNotFoundError(x)
     out=Path(a.output_dir)
     out.mkdir(parents=True,exist_ok=False)
-    common=["--headless","--episodes",str(a.episodes),"--seed",str(a.seed),"--max-steps",str(a.max_steps),
+    preflight=out/"preflight.json"
+    print("[traffic] Running mandatory locomotion and actor preflight...",flush=True)
+    subprocess.run([sys.executable,"-u","-m","scripts.test_traffic","--headless","--device",a.physics_device,"--output",str(preflight)],check=True)
+    check=json.loads(preflight.read_text())
+    if (not check.get("passed") or check.get("actor_model")!="dynamic-bounded-velocity-v2"
+            or check.get("physics_device")!=a.physics_device):
+        raise RuntimeError("Missing or failed traffic preflight; no benchmark modes started")
+    common=["--headless","--device",a.physics_device,"--episodes",str(a.episodes),"--seed",str(a.seed),"--max-steps",str(a.max_steps),
             "--prediction-horizon",str(a.prediction_horizon),"--types",*a.types]
     paths=[]
     for m in a.modes:
@@ -30,9 +39,15 @@ def main():
         cmd=[sys.executable,"-u","-m","scripts.evaluate_traffic",*common,"--mode",m,"--output",str(path)]
         if not m.startswith("expert"):
             for x in checkpoints:cmd.extend(["--checkpoint",x])
-            cmd.extend(["--calibration",a.calibration,"--samples",str(a.samples),"--flow-steps",str(a.flow_steps)])
+            cmd.extend(["--calibration",a.calibration,"--samples",str(a.samples),"--flow-steps",str(a.flow_steps),"--policy-device",a.policy_device])
         print(f"Running {m}: {' '.join(cmd)}",flush=True)
         subprocess.run(cmd,check=True)
+        report=json.loads(path.read_text())
+        if (report.get("requested_episodes")!=a.episodes or len(report.get("episodes",[]))!=a.episodes
+                or any(r.get("outcome") not in ("success","collision","timeout") for r in report["episodes"])
+                or report.get("mode")!=m or report.get("manifest",{}).get("version")!="dynamic-traffic-v2-velocity"
+                or report["manifest"].get("physics_device")!=a.physics_device):
+            raise RuntimeError(f"Incomplete or incompatible report: {path}")
         paths.append(str(path))
         (out/"completed_reports.json").write_text(json.dumps(paths,indent=2))
     subprocess.run([sys.executable,"-m","scripts.compare_traffic","--reports",*paths,"--output",str(out/"benchmark.json")],check=True)

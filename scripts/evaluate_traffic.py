@@ -1,5 +1,6 @@
 """Matched dynamic-traffic rollout with vision, snapshot guard, and predictive guard."""
 import argparse
+from scripts.traffic_shutdown import close_app
 from isaaclab.app import AppLauncher
 from warehouse_nav.simulation.dynamic_traffic import TRAFFIC_TYPES,make_suite
 
@@ -15,13 +16,17 @@ def main():
     p.add_argument("--episodes",type=int,default=3);p.add_argument("--seed",type=int,default=41000)
     p.add_argument("--types",nargs="+",choices=TRAFFIC_TYPES,default=list(TRAFFIC_TYPES))
     p.add_argument("--max-steps",type=int,default=600);p.add_argument("--log-every",type=int,default=50)
-    p.add_argument("--output",required=True);AppLauncher.add_app_launcher_args(p);a=p.parse_args()
+    p.add_argument("--policy-device",default="cuda:0",help="PyTorch inference device, independent of the physics device")
+    p.add_argument("--output",required=True);AppLauncher.add_app_launcher_args(p);p.set_defaults(device="cuda:0");a=p.parse_args()
     if min(a.episodes,a.max_steps,a.log_every,a.hold_steps)<1 or not 0<a.release_ratio<=1 or not 0<a.prediction_horizon<=5:
         p.error("Invalid evaluation parameters")
     is_expert=a.mode in ("expert","expert-predictive")
     if not is_expert and not (a.checkpoint and a.calibration):p.error("Learned modes require checkpoint and calibration")
     suite=make_suite(a.seed,a.episodes,a.types)
+    print(f"[traffic] Launching Isaac with physics on {a.device} and cameras enabled...",flush=True)
     a.enable_cameras=True;app=AppLauncher(a).app
+    print("[traffic] Isaac app initialized.",flush=True)
+    success=False
     try:
         import json,time,hashlib
         from pathlib import Path
@@ -31,6 +36,7 @@ def main():
         from warehouse_nav.simulation.scene_spec import SceneSpec
         from warehouse_nav.simulation.dynamic_traffic import ACTOR_SIDE,ACTOR_HEIGHT,ROBOT_RADIUS,ACTOR_RADIUS
         from warehouse_nav.simulation.isaac.traffic_env import TrafficEnv
+        from warehouse_nav.simulation.traffic_motion import ACTOR_MASS,XY_SPEED_MARGIN,Z_SPEED_LIMIT,ANGULAR_SPEED_LIMIT,ANGULAR_GAIN
         from warehouse_nav.planning.dwa import Expert,choose
         from warehouse_nav.planning.recovery import feasible,SCALE
         from warehouse_nav.planning.dynamic_guard import predictive_feasible,constant_velocity_ttc,clearance
@@ -42,13 +48,23 @@ def main():
         if out.exists():raise FileExistsError(f"Choose a new output: {out}")
         predictor=None;gate_settings=None
         if not is_expert:
-            pred=Predictor(a.checkpoint,a.device,a.samples,a.flow_steps)
+            policy_device=torch.device(a.policy_device)
+            if policy_device.type not in ("cpu","cuda"):
+                raise ValueError("--policy-device must be cpu or cuda[:index]")
+            if policy_device.type=="cuda":
+                if not torch.cuda.is_available():raise RuntimeError("CUDA inference unavailable; use --policy-device cpu if intended")
+                if policy_device.index is None:policy_device=torch.device("cuda:0")
+                if policy_device.index>=torch.cuda.device_count():raise RuntimeError("Requested CUDA device does not exist")
+            print(f"[traffic] Loading policy on {policy_device}...",flush=True)
+            pred=Predictor(a.checkpoint,str(policy_device),a.samples,a.flow_steps)
+            print("[traffic] Policy loaded.",flush=True)
             threshold=validate_calibration(json.loads(Path(a.calibration).read_text()),pred)
             predictor=pred
             gate_settings=dict(predictor=pred.identity,calibration_sha256=sha256(a.calibration),threshold=threshold,
-                               release_ratio=a.release_ratio,hold_steps=a.hold_steps)
+                               release_ratio=a.release_ratio,hold_steps=a.hold_steps,policy_device=str(policy_device))
         scene=SceneSpec()
-        manifest=dict(version="dynamic-traffic-v1",seed=a.seed,episodes=a.episodes,max_steps=a.max_steps,
+        manifest=dict(version="dynamic-traffic-v2-velocity",physics_device=a.device,actor_model=TrafficEnv.ACTOR_MODEL,
+                      actor_mass_kg=ACTOR_MASS,actor_velocity_settings=dict(xy_speed_margin=XY_SPEED_MARGIN,z_speed_limit=Z_SPEED_LIMIT,angular_speed_limit=ANGULAR_SPEED_LIMIT,angular_gain=ANGULAR_GAIN),seed=a.seed,episodes=a.episodes,max_steps=a.max_steps,
                       control_hz=10,physics_hz=60,scene=scene.metadata(),actor_side=ACTOR_SIDE,actor_height=ACTOR_HEIGHT,
                       robot_radius=ROBOT_RADIUS,actor_radius=ACTOR_RADIUS,near_miss_clearance_m=.2,ttc_warning_s=2.,
                       fixtures=[s.metadata() for s in suite])
@@ -141,11 +157,20 @@ def main():
                      min_traffic_clearance_m=min(clearances),min_ttc_s=min(valid_ttc) if valid_ttc else None,
                      near_miss=any(x<.2 for x in clearances),disc_overlap=any(x<=0 for x in clearances),
                      ttc_warning_steps=sum(x is not None and x<2. for x in ttcs[1:]),max_contact_force=peak_force,
-                     max_actor_tracking_error_m=env.max_tracking_error,controller_sources=sources,
+                     max_actor_tracking_error_m=env.max_tracking_error,max_actor_nonterminal_tracking_error_m=env.max_nonterminal_tracking_error,controller_sources=sources,
                      intervention_reasons=reasons,disagreement=scores,snapshot_unsafe=snapshot_flags,
                      predictive_unsafe=predictive_flags,source_counts=dict(Counter(sources)))
             rows.append(row);save()
             print(f"Episode {i+1}/{a.episodes}: {s.name} {outcome}, steps={n}, clearance={min(clearances):.2f}m, sources={row['source_counts']}",flush=True)
             if outcome=="interrupted":break
-    finally:app.close()
+        if len(rows)!=a.episodes or any(r["outcome"]=="interrupted" for r in rows):
+            raise RuntimeError("Incomplete rollout report; not a valid benchmark")
+        print(f"[traffic] All {len(rows)} episodes committed to {out}; exiting.",flush=True)
+        success=True
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        raise
+    finally:
+        close_app(app,a.headless,success)
 if __name__=="__main__":main()

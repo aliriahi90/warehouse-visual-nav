@@ -14,7 +14,11 @@ def metrics(report):
             raise ValueError("Step trace mismatch")
         if any(len(r[key])!=n+1 for key in ("trajectory","actor_trajectory","actor_velocities","traffic_clearance_m","ttc_s")):
             raise ValueError("State trace mismatch")
-        if r["max_actor_tracking_error_m"]>.08:raise ValueError("Actor tracking outside tolerance")
+        error=r.get("max_actor_nonterminal_tracking_error_m",r["max_actor_tracking_error_m"])
+        if not np.isfinite(error) or error>.08:
+            raise ValueError("Actor tracking outside tolerance")
+        if r["outcome"]!="collision" and r["max_actor_tracking_error_m"]>.08:
+            raise ValueError("Only measured terminal collisions may exceed actor tracking tolerance")
         steps+=n;counts.update(r["controller_sources"])
         switches+=sum(x!=y for x,y in zip(r["controller_sources"],r["controller_sources"][1:]))
         snapshot+=sum(r["snapshot_unsafe"]);predictive+=sum(r["predictive_unsafe"]);ttc+=r["ttc_warning_steps"]
