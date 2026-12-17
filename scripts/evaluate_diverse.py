@@ -6,17 +6,19 @@ from warehouse_nav.simulation.scene_spec import SceneSpec,add_scene_args,scene_f
 
 def main():
     p=argparse.ArgumentParser();p.add_argument("--config",default="configs/collection_v3.yaml")
-    p.add_argument("--policy",choices=["expert_v2","expert_v3","bc","ppo"],required=True)
+    p.add_argument("--policy",choices=["expert_v2","expert_v3","bc","ppo","ppo13"],required=True)
     p.add_argument("--checkpoint");p.add_argument("--ppo-checkpoint");p.add_argument("--sensor-mode",choices=["full","rgb-missing","depth-missing","both-missing"],default="full");p.add_argument("--episodes",type=int,default=20)
     p.add_argument("--seed",type=int,default=10000);p.add_argument("--max-steps",type=int,default=1200)
     p.add_argument("--output",required=True);p.add_argument("--rack-usd")
     p.add_argument("--action-samples",type=int,default=1,help="Generative first-action medoid from N samples")
+    p.add_argument("--actor-init",help="Phase 13 actor bundle")
     p.add_argument("--execute-steps",type=int,default=1,help="Replan after K predicted commands")
     p.add_argument("--history-mode",choices=["trained","past","repeat"],default="trained")
     add_scene_args(p);AppLauncher.add_app_launcher_args(p);a=p.parse_args()
     scene=scene_from_args(a)
-    if a.policy in ("bc","ppo") and not a.checkpoint:p.error("--checkpoint required for bc/ppo")
-    if a.policy=="ppo" and not a.ppo_checkpoint:p.error("--ppo-checkpoint required for ppo")
+    if a.policy in ("bc","ppo","ppo13") and not a.checkpoint:p.error("--checkpoint required for bc/ppo")
+    if a.policy in ("ppo","ppo13") and not a.ppo_checkpoint:p.error("--ppo-checkpoint required for ppo")
+    if a.policy=="ppo13" and not a.actor_init:p.error("--actor-init required for ppo13")
     if min(a.episodes,a.max_steps,a.action_samples)<1:p.error("positive episodes and max steps required")
     if a.execute_steps<1:p.error("Positive execution horizon required")
     if a.policy!="bc" and (a.execute_steps!=1 or a.history_mode!="trained"):p.error("History and chunk execution are BC-only")
@@ -74,6 +76,23 @@ def main():
             base=FrozenBC(a.checkpoint,a.device)
             if base.sha!=ppo_meta["base_sha256"] or base.dim!=ppo_meta["feature_dim"]:raise ValueError("PPO base checkpoint mismatch")
             ppo=PPO.load(str(ppo_path),device="cpu")
+        elif a.policy=="ppo13":
+            from stable_baselines3 import PPO
+            from warehouse_nav.rl.ppo13 import FrozenContext,ActorBundle
+            from warehouse_nav.rl.ppo13_common import VERSION,sha256,init_metadata_valid,validate_disjoint
+            if cfg["control_hz"]!=10:raise ValueError("Phase13 expects 10 Hz")
+            encoder=FrozenContext(a.checkpoint,a.device);bundle=ActorBundle(a.actor_init,encoder)
+            ppo_path=Path(a.ppo_checkpoint)
+            if ppo_path.suffix!=".zip":ppo_path=Path(str(ppo_path)+".zip")
+            ppo_meta=json.loads(ppo_path.with_suffix(".meta.json").read_text())
+            if ppo_meta["version"]!=VERSION or ppo_meta["encoder_sha256"]!=encoder.sha or ppo_meta["actor_init_sha256"]!=bundle.sha or ppo_meta["feature_dim"]!=encoder.dim or ppo_meta["checkpoint_sha256"]!=sha256(ppo_path):
+                raise ValueError("PPO13 artifact mismatch")
+            init_metadata_valid(bundle.meta,encoder.sha,ppo_meta["seed"])
+            validate_disjoint(ppo_meta["scenario_seed"],ppo_meta["scenario_count"],a.seed,a.episodes)
+            ppo=PPO.load(str(ppo_path),device="cpu")
+            if ppo.num_timesteps!=ppo_meta["actual_steps"]:raise ValueError("PPO13 step count mismatch")
+            policy_settings=dict(mode=ppo_meta["mode"],actual_steps=ppo_meta["actual_steps"],train_seed=ppo_meta["seed"],
+                checkpoint_sha256=ppo_meta["checkpoint_sha256"],encoder_sha256=encoder.sha,actor_init_sha256=bundle.sha)
         for i,name in enumerate(scenarios):
             if not app.is_running():break
             seed=a.seed+i;torch.manual_seed(seed)
@@ -84,12 +103,13 @@ def main():
             monitor=StagnationDetector(q)
             tracker=RecoveringExpert(scenario.path,Grid(env.obstacles,inflation=.5),scenario.goal,q.max_recovery_attempts) if a.policy=="expert_v3" else Expert(scenario.path)
             if a.policy=="bc":history.reset();chunk.reset()
+            elif a.policy=="ppo13":encoder.reset()
             length=0.;latency=[];plan_latency=[];actions=[];trajectory=[pose.tolist()];outcome="timeout";min_scan=12.
             for k in range(a.max_steps):
                 if not app.is_running():outcome="interrupted";break
                 t=time.perf_counter()
                 policy_obs=obs
-                if a.sensor_mode!="full" and a.policy in ("bc","ppo"):
+                if a.sensor_mode!="full" and a.policy in ("bc","ppo","ppo13"):
                     policy_obs=dict(obs)
                     if a.sensor_mode in ("rgb-missing","both-missing"):policy_obs["rgb"]=np.zeros_like(obs["rgb"])
                     if a.sensor_mode in ("depth-missing","both-missing"):policy_obs["depth"]=np.full_like(obs["depth"],20.)
@@ -116,6 +136,10 @@ def main():
                     features,base_action=base.features(policy_obs,pose,tracker)
                     proposal,_=ppo.predict(features,deterministic=True)
                     action=compose_action(base_action,proposal,ppo_meta["mode"],ppo_meta["scale"])
+                elif a.policy=="ppo13":
+                    features=bundle.features(encoder.observation(policy_obs,pose,tracker))
+                    proposal,_=ppo.predict(features,deterministic=True)
+                    action=bundle.command(features,proposal,ppo_meta["mode"],ppo_meta["scale"])
                 else:action,_=tracker.action(pose,obs["state"][2:],scan)
                 latency.append(time.perf_counter()-t);actions.append(action.tolist())
                 obs,_,done,trunc,info=env.step(action);new=info["pose"]
@@ -141,7 +165,7 @@ def main():
             rows.append(row);print({k:v for k,v in row.items() if k not in ("trajectory","commands")},flush=True)
             tmp=out.with_suffix(out.suffix+".tmp")
             tmp.write_text(json.dumps(dict(policy=a.policy,checkpoint=a.checkpoint,seed=a.seed,action_samples=a.action_samples,
-                policy_settings=policy_settings,requested_episodes=a.episodes,ppo_checkpoint=a.ppo_checkpoint,sensor_mode=a.sensor_mode,scenario_hash=scenario_hash,manifest=manifest,counts=dict(Counter(r["outcome"] for r in rows)),episodes=rows),indent=2,allow_nan=False))
+                policy_settings=policy_settings,requested_episodes=a.episodes,ppo_checkpoint=a.ppo_checkpoint,actor_init=a.actor_init,sensor_mode=a.sensor_mode,scenario_hash=scenario_hash,manifest=manifest,counts=dict(Counter(r["outcome"] for r in rows)),episodes=rows),indent=2,allow_nan=False))
             tmp.replace(out)
             if outcome=="interrupted":break
         if len(rows)!=a.episodes or any(r["outcome"]=="interrupted" for r in rows):raise RuntimeError("Incomplete evaluation")
