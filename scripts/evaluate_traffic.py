@@ -4,7 +4,7 @@ from scripts.traffic_shutdown import close_app
 from isaaclab.app import AppLauncher
 from warehouse_nav.simulation.dynamic_traffic import TRAFFIC_TYPES,make_suite
 
-MODES=("raw","snapshot","predictive","hybrid","expert","expert-predictive")
+MODES=("raw","snapshot","predictive","hybrid","expert","expert-predictive","yielding","hybrid-yielding","expert-yielding")
 
 def main():
     p=argparse.ArgumentParser()
@@ -13,6 +13,8 @@ def main():
     p.add_argument("--samples",type=int,default=6);p.add_argument("--flow-steps",type=int,default=8)
     p.add_argument("--release-ratio",type=float,default=.8);p.add_argument("--hold-steps",type=int,default=3)
     p.add_argument("--prediction-horizon",type=float,default=1.5)
+    p.add_argument("--shadow-rgbd",action="store_true",help="Log image-only actor estimates; never use them for control")
+    p.add_argument("--shadow-checkpoint",help="Optional learned RGB-D mask model; shadow only")
     p.add_argument("--episodes",type=int,default=3);p.add_argument("--seed",type=int,default=41000)
     p.add_argument("--types",nargs="+",choices=TRAFFIC_TYPES,default=list(TRAFFIC_TYPES))
     p.add_argument("--max-steps",type=int,default=600);p.add_argument("--log-every",type=int,default=50)
@@ -20,7 +22,9 @@ def main():
     p.add_argument("--output",required=True);AppLauncher.add_app_launcher_args(p);p.set_defaults(device="cuda:0");a=p.parse_args()
     if min(a.episodes,a.max_steps,a.log_every,a.hold_steps)<1 or not 0<a.release_ratio<=1 or not 0<a.prediction_horizon<=5:
         p.error("Invalid evaluation parameters")
-    is_expert=a.mode in ("expert","expert-predictive")
+    if a.shadow_checkpoint and not a.shadow_rgbd:p.error("--shadow-checkpoint requires --shadow-rgbd")
+    is_expert=a.mode.startswith("expert")
+    yielding_mode=a.mode in ("yielding","hybrid-yielding","expert-yielding")
     if not is_expert and not (a.checkpoint and a.calibration):p.error("Learned modes require checkpoint and calibration")
     suite=make_suite(a.seed,a.episodes,a.types)
     print(f"[traffic] Launching Isaac with physics on {a.device} and cameras enabled...",flush=True)
@@ -40,6 +44,8 @@ def main():
         from warehouse_nav.planning.dwa import Expert,choose
         from warehouse_nav.planning.recovery import feasible,SCALE
         from warehouse_nav.planning.dynamic_guard import predictive_feasible,constant_velocity_ttc,clearance
+        from warehouse_nav.planning.yielding_guard import YieldConfig,choose_yielding
+        from warehouse_nav.perception.rgbd_tracker import CVTracker,detect_red_box,rotation_wxyz
         from warehouse_nav.data.collection_v3 import relative_state
         from warehouse_nav.uncertainty.statistics import Gate
         from warehouse_nav.uncertainty.predictor import Predictor,validate_calibration,sha256
@@ -69,7 +75,12 @@ def main():
                       robot_radius=ROBOT_RADIUS,actor_radius=ACTOR_RADIUS,near_miss_clearance_m=.2,ttc_warning_s=2.,
                       fixtures=[s.metadata() for s in suite])
         scenario_hash=hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest()
-        settings=dict(prediction_horizon=a.prediction_horizon,snapshot_guard="static-scan-braking-sweep-v1",
+        learned_shadow=None
+        if a.shadow_checkpoint:
+            from warehouse_nav.perception.mask_model import LearnedMaskDetector
+            learned_shadow=LearnedMaskDetector(a.shadow_checkpoint,a.policy_device)
+        yield_cfg=YieldConfig()
+        settings=dict(yielding_guard=yield_cfg.metadata(),shadow_rgbd=bool(a.shadow_rgbd),shadow_checkpoint_sha256=sha256(a.shadow_checkpoint) if a.shadow_checkpoint else None,prediction_horizon=a.prediction_horizon,snapshot_guard="static-scan-braking-sweep-v1",
                       predictive_guard="constant-velocity-tracked-disc-v1",fallback="same-waypoint-DWA",
                       actor_observation="privileged physics pose and finite-difference velocity",gate=gate_settings)
         rows=[]
@@ -93,6 +104,46 @@ def main():
             clearances=[clearance(pose,info["actor_xy"])]
             ttcs=[constant_velocity_ttc(pose,obs["state"][2:],info["actor_xy"],info["actor_velocity"])]
             commands=[];sources=[];reasons=[];scores=[];snapshot_flags=[];predictive_flags=[]
+            shadow_filter=CVTracker();shadow_rows=[];yield_rows=[];shadow_debug=set()
+            def shadow_record(obs,info):
+                # Camera pose/intrinsics are simulated ego localization/calibration.
+                # Never send privileged actor state into detector/filter.
+                camera=env.camera.data
+                K=camera.intrinsic_matrices[0].detach().cpu().numpy()
+                pos=camera.pos_w[0].detach().cpu().numpy()
+                q=camera.quat_w_ros[0].detach().cpu().numpy()
+                begin=time.perf_counter()
+                detection,mask=(learned_shadow.detect(obs["rgb"],obs["depth"],K,pos,q) if learned_shadow else detect_red_box(obs["rgb"],obs["depth"],K,pos,q))
+                estimate=shadow_filter.step(detection)
+                estimate["latency_ms"]=(time.perf_counter()-begin)*1000
+                estimate["detected"]=detection is not None
+                estimate["bbox"]=list(detection.bbox) if detection is not None else None
+                # Ground truth is used strictly AFTER estimation, for scoring.
+                gt=np.asarray(info["actor_xy"]);av=np.asarray(info["actor_velocity"])
+                optical=(np.r_[gt,ACTOR_HEIGHT/2+.025]-pos)@rotation_wxyz(q)
+                visible=False
+                if .15<optical[2]<12.:
+                    pixel=K@optical;pixel=pixel[:2]/pixel[2]
+                    h,w=obs["depth"].shape[:2]
+                    visible=bool(0<=pixel[0]<w and 0<=pixel[1]<h)
+                estimate["gt_center_in_fov_12m"]=visible
+                estimate["gt_range_m"]=float(np.linalg.norm(gt-pos[:2]))
+                estimate["position_error_m"]=None if estimate["xy"] is None else float(np.linalg.norm(np.asarray(estimate["xy"])-gt))
+                estimate["velocity_error_mps"]=None if estimate["velocity"] is None else float(np.linalg.norm(np.asarray(estimate["velocity"])-av))
+                # Save a few diagnostic frames only, not a full video.
+                tags=[]
+                if visible:tags.append("fov")
+                if detection is not None:tags.append("detection")
+                if visible and estimate["gt_range_m"]<4.:tags.append("near")
+                for tag in tags:
+                    if tag in shadow_debug:continue
+                    from PIL import Image
+                    debug=out.parent/(out.stem+"_rgbd_debug")
+                    debug.mkdir(exist_ok=True)
+                    overlay=np.asarray(obs["rgb"]).copy();overlay[mask]=[255,0,255]
+                    Image.fromarray(np.concatenate([obs["rgb"],overlay],axis=1)).save(debug/f"{s.seed}_{tag}.png")
+                    shadow_debug.add(tag)
+                return estimate
             latency=[];actor_velocities=[info["actor_velocity"].tolist()]
             length=0.;min_scan=float(info["static_lidar"].min());outcome="timeout";peak_force=0.
             for k in range(a.max_steps):
@@ -100,16 +151,18 @@ def main():
                 t=time.perf_counter();vel=obs["state"][2:]
                 state=relative_state(pose,tracker.waypoint(pose),vel)
                 scan=info["lidar"];static=info["static_lidar"];actor=info["actor_xy"];av=info["actor_velocity"]
-                def dwa():
-                    cmd,diag=choose(state[:2],vel,scan)
+                def dwa(use_static=False):
+                    cmd,diag=choose(state[:2],vel,static if use_static else scan)
                     return (cmd/SCALE).astype(np.float32),diag["blocked"]
                 def snapshot(cmd):
                     return bool(np.isfinite(cmd).all() and feasible(cmd,scan,vel))
                 def predictive(cmd):
                     return bool(predictive_feasible(cmd,static,pose,vel,actor,av,a.prediction_horizon))
+                if a.shadow_rgbd:
+                    shadow_rows.append(shadow_record(obs,info));t=time.perf_counter()
                 score=None;uncertain=False;blocked=False
                 if is_expert:
-                    proposal,blocked=dwa()
+                    proposal,blocked=dwa(use_static=yielding_mode)
                 else:
                     proposal_batch,score_batch=predictor.predict(obs["rgb"][None],obs["depth"][None],state[None])
                     proposal=proposal_batch[0];score=float(score_batch[0]);uncertain=gate.update(score)
@@ -118,6 +171,18 @@ def main():
                 source="expert" if is_expert else "learned";reason="none";action=proposal
                 if not finite:
                     action=np.zeros(2,np.float32);source="stop";reason="invalid_prediction"
+                elif yielding_mode:
+                    candidate=proposal
+                    if a.mode=="hybrid-yielding" and uncertain:
+                        candidate,blocked=dwa(use_static=True)
+                        source="fallback";reason="uncertainty"
+                    action,diag=choose_yielding(candidate,state[:2],pose,vel,static,actor,av,yield_cfg)
+                    yield_rows.append(diag)
+                    if diag["reason"]!="accepted":
+                        reason=diag["reason"]
+                        source="stop" if not np.any(action) else "fallback"
+                    elif is_expert and blocked:
+                        source="stop";reason="blocked"
                 elif is_expert:
                     if blocked or (a.mode=="expert-predictive" and not ps):
                         action=np.zeros(2,np.float32);source="stop";reason="blocked" if blocked else "predictive"
@@ -132,6 +197,8 @@ def main():
                         if blocked or not guard(candidate):
                             action=np.zeros(2,np.float32);source="stop"
                         else:action=candidate;source="fallback"
+                if yielding_mode and not finite:
+                    yield_rows.append({"reason":"invalid_prediction","no_safe_plan":True})
                 latency.append(time.perf_counter()-t)
                 commands.append(action.tolist());sources.append(source);reasons.append(reason)
                 scores.append(score if score is not None and np.isfinite(score) else None)
@@ -160,6 +227,10 @@ def main():
                      max_actor_tracking_error_m=env.max_tracking_error,max_actor_nonterminal_tracking_error_m=env.max_nonterminal_tracking_error,controller_sources=sources,
                      intervention_reasons=reasons,disagreement=scores,snapshot_unsafe=snapshot_flags,
                      predictive_unsafe=predictive_flags,source_counts=dict(Counter(sources)))
+            if a.shadow_rgbd:row["rgbd_shadow"]=shadow_rows
+            if yielding_mode:
+                row["yielding_diagnostics"]=yield_rows
+                row["no_safe_plan_steps"]=sum(r["no_safe_plan"] for r in yield_rows)
             rows.append(row);save()
             print(f"Episode {i+1}/{a.episodes}: {s.name} {outcome}, steps={n}, clearance={min(clearances):.2f}m, sources={row['source_counts']}",flush=True)
             if outcome=="interrupted":break

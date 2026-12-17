@@ -38,6 +38,7 @@ datasets/
 # Archives
 *.zip
 other/
+data/
 
 # Operating system
 .DS_Store

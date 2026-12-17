@@ -19,6 +19,10 @@ def metrics(report):
             raise ValueError("Actor tracking outside tolerance")
         if r["outcome"]!="collision" and r["max_actor_tracking_error_m"]>.08:
             raise ValueError("Only measured terminal collisions may exceed actor tracking tolerance")
+        if "yielding_diagnostics" in r and len(r["yielding_diagnostics"])!=n:
+            raise ValueError("Yielding trace mismatch")
+        if "rgbd_shadow" in r and len(r["rgbd_shadow"])!=n:
+            raise ValueError("Shadow trace mismatch")
         steps+=n;counts.update(r["controller_sources"])
         switches+=sum(x!=y for x,y in zip(r["controller_sources"],r["controller_sources"][1:]))
         snapshot+=sum(r["snapshot_unsafe"]);predictive+=sum(r["predictive_unsafe"]);ttc+=r["ttc_warning_steps"]
@@ -32,6 +36,7 @@ def metrics(report):
                 expert_fraction=counts["expert"]/steps,fallback_fraction=counts["fallback"]/steps,
                 stop_fraction=counts["stop"]/steps,snapshot_unsafe_fraction=snapshot/steps,
                 predictive_unsafe_fraction=predictive/steps,controller_switches=switches,
+                no_safe_plan_fraction=sum(r.get("no_safe_plan_steps",0) for r in rows)/steps if all("yielding_diagnostics" in r for r in rows) else None,
                 max_actor_tracking_error_m=max(r["max_actor_tracking_error_m"] for r in rows))
 
 def compare_traffic(reports):

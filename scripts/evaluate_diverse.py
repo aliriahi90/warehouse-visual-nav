@@ -1,5 +1,6 @@
 """Matched closed-loop scenarios, scene stress tests and raw BC/PPO evaluation."""
 import argparse
+from scripts.traffic_shutdown import close_app
 from isaaclab.app import AppLauncher
 from warehouse_nav.simulation.scene_spec import SceneSpec,add_scene_args,scene_from_args,sample_scene_scenario
 
@@ -9,12 +10,14 @@ def main():
     p.add_argument("--checkpoint");p.add_argument("--ppo-checkpoint");p.add_argument("--sensor-mode",choices=["full","rgb-missing","depth-missing","both-missing"],default="full");p.add_argument("--episodes",type=int,default=20)
     p.add_argument("--seed",type=int,default=10000);p.add_argument("--max-steps",type=int,default=1200)
     p.add_argument("--output",required=True);p.add_argument("--rack-usd")
+    p.add_argument("--action-samples",type=int,default=1,help="Generative first-action medoid from N samples")
     add_scene_args(p);AppLauncher.add_app_launcher_args(p);a=p.parse_args()
     scene=scene_from_args(a)
     if a.policy in ("bc","ppo") and not a.checkpoint:p.error("--checkpoint required for bc/ppo")
     if a.policy=="ppo" and not a.ppo_checkpoint:p.error("--ppo-checkpoint required for ppo")
-    if min(a.episodes,a.max_steps)<1:p.error("positive episodes and max steps required")
+    if min(a.episodes,a.max_steps,a.action_samples)<1:p.error("positive episodes and max steps required")
     a.enable_cameras=True;app=AppLauncher(a).app
+    success=False
     try:
         import json,time,hashlib
         from pathlib import Path
@@ -30,6 +33,8 @@ def main():
         from warehouse_nav.planning.recovery import RecoveringExpert
         from warehouse_nav.simulation.isaac.navigation_env import WarehouseNavEnv
         from warehouse_nav.simulation.isaac.sensors import scan_static
+        out=Path(a.output);out.parent.mkdir(parents=True,exist_ok=True)
+        if out.exists():raise FileExistsError(out)
         cfg=read_config(a.config);init=cfg["initialization"];st=cfg["stagnation"]
         env=WarehouseNavEnv(a.device,not a.headless,a.rack_usd,max_steps=a.max_steps,scene_spec=scene)
         scenarios=schedule(cfg["scenario_sampling"],a.episodes,a.seed);rows=[]
@@ -39,6 +44,7 @@ def main():
         # Preserve exact legacy hash for default scene, allowing comparison with existing pilot.
         if scene!=SceneSpec() or a.challenge_only:
             manifest.update(scene=scene.metadata(),challenge_only=a.challenge_only)
+        if a.action_samples!=1:manifest["action_samples"]=a.action_samples
         scenario_hash=hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest()
         if a.policy=="bc":
             from warehouse_nav.models.policy import Policy
@@ -78,7 +84,13 @@ def main():
                     # action or LiDAR input is used by the student policy.
                     state=relative_state(pose,tracker.waypoint(pose),obs["state"][2:])
                     with torch.inference_mode():
-                        action=model.sample(*(torch.as_tensor(x,device=a.device).unsqueeze(0) for x in (policy_obs["rgb"],policy_obs["depth"],state)))[0,0].cpu().numpy()
+                        inputs=tuple(torch.as_tensor(x,device=a.device).unsqueeze(0) for x in (policy_obs["rgb"],policy_obs["depth"],state))
+                        if a.action_samples==1 or model.head=="deterministic":
+                            action=model.sample(*inputs)[0,0].cpu().numpy()
+                        else:
+                            context=model.context(*inputs).expand(a.action_samples,-1,-1)
+                            candidates=model.sample_from_context(context)[:,0]
+                            action=candidates[torch.cdist(candidates,candidates).mean(1).argmin()].cpu().numpy()
                 elif a.policy=="ppo":
                     features,base_action=base.features(policy_obs,pose,tracker)
                     proposal,_=ppo.predict(features,deterministic=True)
@@ -101,9 +113,14 @@ def main():
                      p95_inference_ms=float(np.percentile(latency,95)*1000) if latency else None,
                      recovery_attempts=getattr(tracker,"attempts",0),trajectory=trajectory,commands=actions)
             rows.append(row);print({k:v for k,v in row.items() if k not in ("trajectory","commands")},flush=True)
-            out=Path(a.output);out.parent.mkdir(parents=True,exist_ok=True)
-            out.write_text(json.dumps(dict(policy=a.policy,checkpoint=a.checkpoint,seed=a.seed,
-                requested_episodes=a.episodes,ppo_checkpoint=a.ppo_checkpoint,sensor_mode=a.sensor_mode,scenario_hash=scenario_hash,manifest=manifest,counts=dict(Counter(r["outcome"] for r in rows)),episodes=rows),indent=2))
+            tmp=out.with_suffix(out.suffix+".tmp")
+            tmp.write_text(json.dumps(dict(policy=a.policy,checkpoint=a.checkpoint,seed=a.seed,action_samples=a.action_samples,
+                requested_episodes=a.episodes,ppo_checkpoint=a.ppo_checkpoint,sensor_mode=a.sensor_mode,scenario_hash=scenario_hash,manifest=manifest,counts=dict(Counter(r["outcome"] for r in rows)),episodes=rows),indent=2,allow_nan=False))
+            tmp.replace(out)
             if outcome=="interrupted":break
-    finally:app.close()
+        if len(rows)!=a.episodes or any(r["outcome"]=="interrupted" for r in rows):raise RuntimeError("Incomplete evaluation")
+        print(f"All {len(rows)} episodes committed: {out}",flush=True);success=True
+    except BaseException:
+        import traceback;traceback.print_exc();raise
+    finally:close_app(app,a.headless,success)
 if __name__=="__main__":main()

@@ -5,7 +5,7 @@ import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObject,RigidObjectCfg
 from .navigation_env import WarehouseNavEnv
 from .controller import wheel_targets
-from .sensors import scan_static
+from .sensors import scan_static,make_sensors
 from warehouse_nav.simulation.dynamic_traffic import ACTOR_SIDE,ACTOR_HEIGHT,Track
 from warehouse_nav.simulation.traffic_motion import ACTOR_MASS,velocity_command,projected_box_extent
 
@@ -15,7 +15,9 @@ class TrafficEnv(WarehouseNavEnv):
     ACTOR_Z=ACTOR_HEIGHT/2+.025
     ACTOR_MODEL="dynamic-bounded-velocity-v2"
 
-    def __init__(self,device="cuda:0",*args,**kwargs):
+    def __init__(self,device="cuda:0",*args,annotations=False,actor_color=(.9,.18,.08),**kwargs):
+        self.annotations=bool(annotations);self.actor_color=tuple(map(float,actor_color))
+        if len(self.actor_color)!=3 or not np.isfinite(self.actor_color).all() or not all(0<=v<=1 for v in self.actor_color):raise ValueError("Invalid actor RGB")
         self.track=None;self.traffic_time=0.;self.freeze_traffic=True
         print(f"[traffic] Constructing {device} PhysX scene with velocity-controlled actor...",flush=True)
         super().__init__(device,*args,**kwargs)
@@ -25,6 +27,9 @@ class TrafficEnv(WarehouseNavEnv):
         self.actor_velocity=np.zeros(2)
         self.max_tracking_error=0.
         self.max_nonterminal_tracking_error=0.
+
+    def _make_sensors(self):
+        return make_sensors(self.annotations)
 
     def _spawn_extra_assets(self):
         self.actor=RigidObject(RigidObjectCfg(
@@ -36,7 +41,8 @@ class TrafficEnv(WarehouseNavEnv):
                     linear_damping=0.,angular_damping=0.),
                 mass_props=sim_utils.MassPropertiesCfg(mass=ACTOR_MASS),
                 collision_props=sim_utils.CollisionPropertiesCfg(),
-                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(.9,.18,.08))),
+                semantic_tags=[("class","traffic_actor")] if self.annotations else None,
+                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=self.actor_color)),
             init_state=RigidObjectCfg.InitialStateCfg(pos=(0.,8.65,self.ACTOR_Z))))
 
     def _read_actor(self):

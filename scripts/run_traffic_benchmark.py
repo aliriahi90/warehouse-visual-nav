@@ -10,11 +10,14 @@ def main():
     p.add_argument("--samples",type=int,default=6);p.add_argument("--flow-steps",type=int,default=8)
     p.add_argument("--episodes",type=int,default=3);p.add_argument("--seed",type=int,default=41000)
     p.add_argument("--types",nargs="+",choices=["crossing","oncoming","slow_lead"],default=["crossing","oncoming","slow_lead"])
-    p.add_argument("--modes",nargs="+",choices=["raw","snapshot","predictive","hybrid","expert","expert-predictive"],
+    p.add_argument("--modes",nargs="+",choices=["raw","snapshot","predictive","hybrid","expert","expert-predictive","yielding","hybrid-yielding","expert-yielding"],
                    default=["raw","snapshot","predictive","hybrid","expert"])
     p.add_argument("--prediction-horizon",type=float,default=1.5)
+    p.add_argument("--shadow-rgbd",action="store_true")
+    p.add_argument("--shadow-checkpoint")
     p.add_argument("--max-steps",type=int,default=600);p.add_argument("--output-dir",required=True)
     a=p.parse_args()
+    if a.shadow_checkpoint and (not a.shadow_rgbd or not Path(a.shadow_checkpoint).is_file()):p.error("Provide an existing --shadow-checkpoint with --shadow-rgbd")
     if len(set(a.modes))!=len(a.modes) or len(a.modes)<2:p.error("Choose at least two unique modes")
     if len(set(a.types))!=len(a.types) or min(a.episodes,a.samples,a.flow_steps,a.max_steps)<1:p.error("Invalid schedule")
     if a.seed<0 or not 0<a.prediction_horizon<=5:p.error("Invalid seed or horizon")
@@ -33,10 +36,13 @@ def main():
         raise RuntimeError("Missing or failed traffic preflight; no benchmark modes started")
     common=["--headless","--device",a.physics_device,"--episodes",str(a.episodes),"--seed",str(a.seed),"--max-steps",str(a.max_steps),
             "--prediction-horizon",str(a.prediction_horizon),"--types",*a.types]
+    if a.shadow_rgbd:common.append("--shadow-rgbd")
+    if a.shadow_checkpoint:common.extend(["--shadow-checkpoint",a.shadow_checkpoint])
     paths=[]
     for m in a.modes:
         path=out/f"{m}.json"
         cmd=[sys.executable,"-u","-m","scripts.evaluate_traffic",*common,"--mode",m,"--output",str(path)]
+        if m.startswith("expert") and a.shadow_checkpoint:cmd.extend(["--policy-device",a.policy_device])
         if not m.startswith("expert"):
             for x in checkpoints:cmd.extend(["--checkpoint",x])
             cmd.extend(["--calibration",a.calibration,"--samples",str(a.samples),"--flow-steps",str(a.flow_steps),"--policy-device",a.policy_device])
