@@ -19,8 +19,7 @@ def main():
     p.add_argument("--eval-seed",type=int,default=53000);p.add_argument("--episodes",type=int,default=20)
     p.add_argument("--max-steps",type=int,default=1200);p.add_argument("--action-samples",type=int,default=1)
     p.add_argument("--device",default="cuda:0");p.add_argument("--config",default="configs/collection_v3.yaml")
-    p.add_argument("--resume",action="store_true",help="Skip completed runs from the same experiment plan",)
-
+    p.add_argument("--resume",action="store_true",help="Skip completed runs from the same plan")
     a=p.parse_args()
     if min(a.horizon,a.epochs,a.samples_per_epoch,a.batch,a.episodes,a.max_steps,a.action_samples)<1:p.error("Invalid budget")
     if len(set(a.models))!=len(a.models) or len(set(a.train_seeds))!=len(a.train_seeds):p.error("No duplicate models or seeds")

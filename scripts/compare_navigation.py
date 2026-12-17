@@ -38,11 +38,17 @@ def summarize(rows):
     for name in sorted(set(r["scenario"] for r in rows)):
         subset=[r for r in rows if r["scenario"]==name];scenarios[name]={"success":sum(r["outcome"]=="success" for r in subset),"n":len(subset)}
     lat=[r["p95_inference_ms"] for r in rows if r.get("p95_inference_ms") is not None]
-    return dict(n=n,counts=dict(counts),success_rate=len(success)/n,success_ci95=wilson(len(success),n),
+    result=dict(n=n,counts=dict(counts),success_rate=len(success)/n,success_ci95=wilson(len(success),n),
         collision_rate=counts["collision"]/n,mean_success_time_s=mean(success,"sim_seconds"),mean_success_path_m=mean(success,"path_length"),
         mean_final_distance_m=mean(rows,"final_distance"),median_episode_p95_inference_ms=float(np.median(lat)) if lat else None,
         planned_path_success_score=float(np.mean([min(1.,r["planned_length"]/max(r["path_length"],1e-6)) if r["outcome"]=="success" else 0. for r in rows])),
         by_scenario=scenarios)
+    if all("plan_calls" in r for r in rows):
+        result.update(total_plan_calls=sum(r["plan_calls"] for r in rows),
+            plan_calls_per_sim_second=sum(r["plan_calls"] for r in rows)/max(.1,sum(r["sim_seconds"] for r in rows)),
+            median_episode_p95_plan_ms=float(np.median([r["p95_plan_ms"] for r in rows if r["p95_plan_ms"] is not None])) if any(r["p95_plan_ms"] is not None for r in rows) else None,
+            mean_policy_ms_per_step=sum(r["mean_policy_ms_per_step"]*r["steps"] for r in rows if r["mean_policy_ms_per_step"] is not None)/max(1,sum(r["steps"] for r in rows)))
+    return result
 
 def compare(reports):
     if len(reports)<2:raise ValueError("Supply at least two reports")

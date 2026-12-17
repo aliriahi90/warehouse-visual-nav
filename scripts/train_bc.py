@@ -22,6 +22,10 @@ def main():
     p.add_argument("--dagger-data",action="append",default=[],help="Additional train-only DAgger files; repeat for multiple rounds")
     p.add_argument("--dagger-fraction",type=float,default=.3)
     p.add_argument("--init-checkpoint",help="Initialize model weights, with a fresh optimizer")
+    p.add_argument("--history",type=int,default=1);p.add_argument("--history-stride",type=int,default=1)
+    p.add_argument("--history-mode",choices=["past","repeat"],default="past")
+    p.add_argument("--device",default=None,help="Training device; default auto")
+    p.add_argument("--val-samples",type=int,default=None,help="Fixed validation subset (without replacement)")
     a=p.parse_args()
     sampling={}
     if a.collection_config:
@@ -35,10 +39,17 @@ def main():
     if a.dagger_data and a.extra_expert_data:p.error("Train extra expert and DAgger sources separately in this version")
     if a.dagger_data and (horizon!=1 or not 0<a.dagger_fraction<1):p.error("DAgger requires horizon=1 and fraction in (0,1)")
     if not 0<=rho<=1 or exponent<0:p.error("Invalid sampling parameters")
-    torch.manual_seed(a.seed);device="cuda" if torch.cuda.is_available() else "cpu"
+    if a.val_samples is not None and a.val_samples<1:p.error("Positive validation budget required")
+    if min(a.history,a.history_stride)<1:p.error("Positive history and stride required")
+    if a.history>1 and a.dagger_data:p.error("Temporal DAgger is not implemented")
+    if a.history==1 and a.history_mode!="past":p.error("Repeat control requires history > 1")
+    torch.manual_seed(a.seed);device=a.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.device(device).type=="cuda" and not torch.cuda.is_available():raise RuntimeError("CUDA requested but unavailable")
     cfg=dict(backbone=a.backbone,head=a.head,horizon=horizon)
-    train_data=Sequences(a.data,"train",horizon,a.split_seed,a.include_failed,a.extra_expert_data)
-    val_data=Sequences(a.data,"val",horizon,a.split_seed)
+    if a.history>1:cfg.update(history=a.history,history_stride=a.history_stride)
+    temporal_args=dict(history=a.history,history_stride=a.history_stride,history_mode=a.history_mode)
+    train_data=Sequences(a.data,"train",horizon,a.split_seed,a.include_failed,a.extra_expert_data,**temporal_args)
+    val_data=Sequences(a.data,"val",horizon,a.split_seed,**temporal_args)
     n=a.samples_per_epoch or len(train_data)
     training_set=train_data;dagger_meta={}
     if a.dagger_data:
@@ -60,11 +71,14 @@ def main():
         sampler=RandomSampler(train_data,generator=torch.Generator().manual_seed(a.seed))
         ess=float(len(train_data))
     train=DataLoader(training_set,batch_size=a.batch,sampler=sampler)
-    val=DataLoader(val_data,batch_size=a.batch)
+    if a.val_samples is not None and a.val_samples<len(val_data):
+        indices=torch.randperm(len(val_data),generator=torch.Generator().manual_seed(a.split_seed))[:a.val_samples].sort().values.tolist()
+        val=DataLoader(torch.utils.data.Subset(val_data,indices),batch_size=a.batch)
+    else:val=DataLoader(val_data,batch_size=a.batch)
     metadata=dict(data=a.data,sampling=a.sampling,rho=rho,exponent=exponent,seed=a.seed,split_seed=a.split_seed,
                   include_failed=a.include_failed,train_episodes=train_data.episode_keys,val_episodes=val_data.episode_keys,
                   train_windows=len(train_data),val_windows=len(val_data),samples_per_epoch=n,effective_sample_size=ess)
-    metadata.update(dagger_meta,init_checkpoint=a.init_checkpoint,extra_expert_data=a.extra_expert_data)
+    metadata.update(dagger_meta,init_checkpoint=a.init_checkpoint,extra_expert_data=a.extra_expert_data,**temporal_args,device=str(device),validation_samples=len(val.dataset))
     print(json.dumps(metadata,indent=2),flush=True)
     m=Policy(**cfg).to(device)
     if a.init_checkpoint:
@@ -75,17 +89,20 @@ def main():
     best=float("inf");out=Path(a.output);out.parent.mkdir(parents=True,exist_ok=True);history=[]
     for epoch in range(a.epochs):
         m.train();total=0;count=0
-        for batch in train:
+        for batch_idx,batch in enumerate(train):
             loss=m.loss(*(x.to(device) for x in batch));opt.zero_grad();loss.backward()
             torch.nn.utils.clip_grad_norm_(m.parameters(),1);opt.step()
             total+=loss.item()*len(batch[0]);count+=len(batch[0])
+            if (batch_idx+1)%100==0:print(f"Epoch {epoch+1}/{a.epochs} train {batch_idx+1}/{len(train)} loss={total/count:.5f}",flush=True)
         m.eval();err=0;size=0
+        print(f"Epoch {epoch+1}/{a.epochs} validating {len(val.dataset)} windows",flush=True)
         # Fixed validation randomness across epochs (generative heads).
-        with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device=="cuda" else []),torch.no_grad():
+        with torch.random.fork_rng(devices=[torch.device(device).index if torch.device(device).index is not None else torch.cuda.current_device()] if torch.device(device).type=="cuda" else []),torch.no_grad():
             torch.manual_seed(a.split_seed)
-            for rgb,dep,state,act in val:
+            for batch_idx,(rgb,dep,state,act) in enumerate(val):
                 pred=m.sample(rgb.to(device),dep.to(device),state.to(device))
                 err+=(pred-act.to(device)).square().sum().item();size+=act.numel()
+                if (batch_idx+1)%100==0:print(f"Validation {batch_idx+1}/{len(val)}",flush=True)
         result=dict(epoch=epoch+1,train_loss=total/count,val_mse=err/size)
         history.append(result);print(json.dumps(result),flush=True)
         if err/size<best:
