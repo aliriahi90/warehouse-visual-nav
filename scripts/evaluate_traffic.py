@@ -4,7 +4,7 @@ from scripts.traffic_shutdown import close_app
 from isaaclab.app import AppLauncher
 from warehouse_nav.simulation.dynamic_traffic import TRAFFIC_TYPES,make_suite
 
-MODES=("raw","snapshot","predictive","hybrid","expert","expert-predictive","yielding","hybrid-yielding","expert-yielding")
+MODES=("raw","snapshot","predictive","hybrid","expert","expert-predictive","yielding","hybrid-yielding","expert-yielding","estimated-yielding","estimated-hybrid-yielding","expert-estimated-yielding","oracle-rgbd-yielding","oracle-rgbd-hybrid-yielding")
 
 def main():
     p=argparse.ArgumentParser()
@@ -14,6 +14,9 @@ def main():
     p.add_argument("--release-ratio",type=float,default=.8);p.add_argument("--hold-steps",type=int,default=3)
     p.add_argument("--prediction-horizon",type=float,default=1.5)
     p.add_argument("--shadow-rgbd",action="store_true",help="Log image-only actor estimates; never use them for control")
+    p.add_argument("--actor-color",choices=["red","blue","green","yellow","purple","gray","white","teal"],default="red")
+    p.add_argument("--lighting",choices=["normal","dim","bright"],default="normal")
+    p.add_argument("--detector-checkpoint",help="Phase 10 learned RGB-D segmentation checkpoint for estimated modes")
     p.add_argument("--shadow-checkpoint",help="Optional learned RGB-D mask model; shadow only")
     p.add_argument("--episodes",type=int,default=3);p.add_argument("--seed",type=int,default=41000)
     p.add_argument("--types",nargs="+",choices=TRAFFIC_TYPES,default=list(TRAFFIC_TYPES))
@@ -24,7 +27,11 @@ def main():
         p.error("Invalid evaluation parameters")
     if a.shadow_checkpoint and not a.shadow_rgbd:p.error("--shadow-checkpoint requires --shadow-rgbd")
     is_expert=a.mode.startswith("expert")
-    yielding_mode=a.mode in ("yielding","hybrid-yielding","expert-yielding")
+    estimated_mode="estimated" in a.mode
+    oracle_depth_mode=a.mode.startswith("oracle-rgbd")
+    depth_control=estimated_mode or oracle_depth_mode
+    yielding_mode=a.mode in ("yielding","hybrid-yielding","expert-yielding") or depth_control
+    if estimated_mode and not a.detector_checkpoint:p.error("Estimated control needs --detector-checkpoint")
     if not is_expert and not (a.checkpoint and a.calibration):p.error("Learned modes require checkpoint and calibration")
     suite=make_suite(a.seed,a.episodes,a.types)
     print(f"[traffic] Launching Isaac with physics on {a.device} and cameras enabled...",flush=True)
@@ -45,6 +52,7 @@ def main():
         from warehouse_nav.planning.recovery import feasible,SCALE
         from warehouse_nav.planning.dynamic_guard import predictive_feasible,constant_velocity_ttc,clearance
         from warehouse_nav.planning.yielding_guard import YieldConfig,choose_yielding
+        from warehouse_nav.planning.estimated_guard import EstimatedGuardCfg,depth_scan,control_estimated
         from warehouse_nav.perception.rgbd_tracker import CVTracker,detect_red_box,rotation_wxyz
         from warehouse_nav.data.collection_v3 import relative_state
         from warehouse_nav.uncertainty.statistics import Gate
@@ -68,23 +76,32 @@ def main():
             predictor=pred
             gate_settings=dict(predictor=pred.identity,calibration_sha256=sha256(a.calibration),threshold=threshold,
                                release_ratio=a.release_ratio,hold_steps=a.hold_steps,policy_device=str(policy_device))
-        scene=SceneSpec()
+        from warehouse_nav.perception.annotations import COLORS
+        scene=SceneSpec(lighting=a.lighting)
         manifest=dict(version="dynamic-traffic-v2-velocity",physics_device=a.device,actor_model=TrafficEnv.ACTOR_MODEL,
                       actor_mass_kg=ACTOR_MASS,actor_velocity_settings=dict(xy_speed_margin=XY_SPEED_MARGIN,z_speed_limit=Z_SPEED_LIMIT,angular_speed_limit=ANGULAR_SPEED_LIMIT,angular_gain=ANGULAR_GAIN),seed=a.seed,episodes=a.episodes,max_steps=a.max_steps,
                       control_hz=10,physics_hz=60,scene=scene.metadata(),actor_side=ACTOR_SIDE,actor_height=ACTOR_HEIGHT,
                       robot_radius=ROBOT_RADIUS,actor_radius=ACTOR_RADIUS,near_miss_clearance_m=.2,ttc_warning_s=2.,
                       fixtures=[s.metadata() for s in suite])
+        if a.actor_color!="red" or a.lighting!="normal":manifest.update(actor_color=a.actor_color,actor_rgb=COLORS[a.actor_color])
         scenario_hash=hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest()
         learned_shadow=None
         if a.shadow_checkpoint:
             from warehouse_nav.perception.mask_model import LearnedMaskDetector
             learned_shadow=LearnedMaskDetector(a.shadow_checkpoint,a.policy_device)
-        yield_cfg=YieldConfig()
+        yield_cfg=YieldConfig();est_cfg=EstimatedGuardCfg()
+        estimated_detector=None
+        if estimated_mode:
+            from warehouse_nav.perception.mask_model import LearnedMaskDetector
+            estimated_detector=LearnedMaskDetector(a.detector_checkpoint,a.policy_device)
+        detector_sha=sha256(a.detector_checkpoint) if a.detector_checkpoint else None
         settings=dict(yielding_guard=yield_cfg.metadata(),shadow_rgbd=bool(a.shadow_rgbd),shadow_checkpoint_sha256=sha256(a.shadow_checkpoint) if a.shadow_checkpoint else None,prediction_horizon=a.prediction_horizon,snapshot_guard="static-scan-braking-sweep-v1",
                       predictive_guard="constant-velocity-tracked-disc-v1",fallback="same-waypoint-DWA",
-                      actor_observation="privileged physics pose and finite-difference velocity",gate=gate_settings)
+                      actor_observation="RGB-D learned mask + depth geometry + CV track; no dynamic truth in control" if estimated_mode else "privileged dynamics with identical depth guard" if oracle_depth_mode else "privileged physics pose and finite-difference velocity",gate=gate_settings)
+        if detector_sha or depth_control:
+            settings.update(estimated_guard=est_cfg.metadata(),detector_checkpoint_sha256=detector_sha)
         rows=[]
-        env=TrafficEnv(a.device,not a.headless,max_steps=a.max_steps,scene_spec=scene)
+        env=TrafficEnv(a.device,not a.headless,max_steps=a.max_steps,scene_spec=scene,actor_color=COLORS[a.actor_color] if a.actor_color!="red" else (.9,.18,.08))
         def save():
             report=dict(policy="dynamic-traffic",mode=a.mode,checkpoint=a.checkpoint,requested_episodes=a.episodes,
                         scenario_hash=scenario_hash,manifest=manifest,settings=settings,
@@ -105,6 +122,7 @@ def main():
             ttcs=[constant_velocity_ttc(pose,obs["state"][2:],info["actor_xy"],info["actor_velocity"])]
             commands=[];sources=[];reasons=[];scores=[];snapshot_flags=[];predictive_flags=[]
             shadow_filter=CVTracker();shadow_rows=[];yield_rows=[];shadow_debug=set()
+            live_filter=CVTracker();live_rows=[]
             def shadow_record(obs,info):
                 # Camera pose/intrinsics are simulated ego localization/calibration.
                 # Never send privileged actor state into detector/filter.
@@ -167,10 +185,40 @@ def main():
                     proposal_batch,score_batch=predictor.predict(obs["rgb"][None],obs["depth"][None],state[None])
                     proposal=proposal_batch[0];score=float(score_batch[0]);uncertain=gate.update(score)
                 finite=bool(np.isfinite(proposal).all())
-                ss=finite and snapshot(proposal);ps=finite and predictive(proposal)
+                # Oracle proposal scores are computed only after new estimated control.
+                ss=ps=False
+                if not depth_control:
+                    ss=finite and snapshot(proposal);ps=finite and predictive(proposal)
                 source="expert" if is_expert else "learned";reason="none";action=proposal
                 if not finite:
                     action=np.zeros(2,np.float32);source="stop";reason="invalid_prediction"
+                elif depth_control:
+                    camera=env.camera.data
+                    K=camera.intrinsic_matrices[0].detach().cpu().numpy()
+                    pos=camera.pos_w[0].detach().cpu().numpy()
+                    q=camera.quat_w_ros[0].detach().cpu().numpy()
+                    if estimated_mode:
+                        det,mask=estimated_detector.detect(obs["rgb"],obs["depth"],K,pos,q)
+                        estimate=live_filter.step(det)
+                    else:
+                        # Deliberately privileged comparator for the same
+                        # controller, not a deployable estimated policy.
+                        estimate=dict(status="observed",xy=actor.tolist(),velocity=av.tolist(),position_sigma=0.)
+                    vs,coverage=depth_scan(obs["depth"],K,pos,q,pose,est_cfg.depth_stride)
+                    candidate=proposal
+                    if a.mode in ("estimated-hybrid-yielding","oracle-rgbd-hybrid-yielding") and uncertain:
+                        candidate,blocked=dwa(use_static=True)
+                        source="fallback";reason="uncertainty"
+                    action,diag=control_estimated(candidate,state[:2],pose,vel,static,vs,coverage,estimate,est_cfg,yield_cfg)
+                    yield_rows.append(diag)
+                    if diag["reason"]!="accepted":
+                        source="stop" if not np.any(action) else "fallback";reason=diag["reason"]
+                    elif is_expert and blocked:
+                        source="stop";reason="blocked"
+                    # Truth used only for diagnostics after the command is fixed.
+                    if estimated_mode:live_rows.append(dict(**estimate,detected=det is not None,depth_coverage=coverage,track_used=diag.get("track_used",False),
+                        position_error_m=None if estimate["xy"] is None else float(np.linalg.norm(np.asarray(estimate["xy"])-actor)),
+                        velocity_error_mps=None if estimate["velocity"] is None else float(np.linalg.norm(np.asarray(estimate["velocity"])-av))))
                 elif yielding_mode:
                     candidate=proposal
                     if a.mode=="hybrid-yielding" and uncertain:
@@ -199,6 +247,11 @@ def main():
                         else:action=candidate;source="fallback"
                 if yielding_mode and not finite:
                     yield_rows.append({"reason":"invalid_prediction","no_safe_plan":True})
+                    if estimated_mode:
+                        live_filter=CVTracker()
+                        live_rows.append(dict(status="invalid_prediction",detected=False,track_used=False,position_error_m=None,velocity_error_mps=None))
+                if depth_control:
+                    ss=finite and snapshot(proposal);ps=finite and predictive(proposal)
                 latency.append(time.perf_counter()-t)
                 commands.append(action.tolist());sources.append(source);reasons.append(reason)
                 scores.append(score if score is not None and np.isfinite(score) else None)
@@ -228,6 +281,7 @@ def main():
                      intervention_reasons=reasons,disagreement=scores,snapshot_unsafe=snapshot_flags,
                      predictive_unsafe=predictive_flags,source_counts=dict(Counter(sources)))
             if a.shadow_rgbd:row["rgbd_shadow"]=shadow_rows
+            if estimated_mode:row["rgbd_control"]=live_rows
             if yielding_mode:
                 row["yielding_diagnostics"]=yield_rows
                 row["no_safe_plan_steps"]=sum(r["no_safe_plan"] for r in yield_rows)

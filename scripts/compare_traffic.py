@@ -21,6 +21,7 @@ def metrics(report):
             raise ValueError("Only measured terminal collisions may exceed actor tracking tolerance")
         if "yielding_diagnostics" in r and len(r["yielding_diagnostics"])!=n:
             raise ValueError("Yielding trace mismatch")
+        if "rgbd_control" in r and len(r["rgbd_control"])!=n:raise ValueError("Estimated-control trace mismatch")
         if "rgbd_shadow" in r and len(r["rgbd_shadow"])!=n:
             raise ValueError("Shadow trace mismatch")
         steps+=n;counts.update(r["controller_sources"])
@@ -28,7 +29,7 @@ def metrics(report):
         snapshot+=sum(r["snapshot_unsafe"]);predictive+=sum(r["predictive_unsafe"]);ttc+=r["ttc_warning_steps"]
         all_clearances.append(r["min_traffic_clearance_m"])
     if not steps:raise ValueError("Empty trajectory")
-    return dict(near_miss_episode_rate=float(np.mean([r["near_miss"] for r in rows])),
+    result=dict(near_miss_episode_rate=float(np.mean([r["near_miss"] for r in rows])),
                 disc_overlap_episode_rate=float(np.mean([r["disc_overlap"] for r in rows])),
                 median_episode_min_clearance_m=float(np.median(all_clearances)),
                 worst_clearance_m=float(min(all_clearances)),
@@ -38,6 +39,13 @@ def metrics(report):
                 predictive_unsafe_fraction=predictive/steps,controller_switches=switches,
                 no_safe_plan_fraction=sum(r.get("no_safe_plan_steps",0) for r in rows)/steps if all("yielding_diagnostics" in r for r in rows) else None,
                 max_actor_tracking_error_m=max(r["max_actor_tracking_error_m"] for r in rows))
+    control=[x for r in rows for x in r.get("rgbd_control",[])]
+    result.update(estimated_track_used_fraction=sum(x["track_used"] for x in control)/len(control) if control else None,
+        estimated_missing_fraction=sum(x["status"]=="missing" for x in control)/len(control) if control else None,
+        estimated_median_position_error_m=None)
+    errors=[x["position_error_m"] for x in control if x["position_error_m"] is not None]
+    if errors:result["estimated_median_position_error_m"]=float(np.median(errors))
+    return result
 
 def compare_traffic(reports):
     baseline=reports[0][1];modes=set();learned_settings=None
@@ -47,8 +55,11 @@ def compare_traffic(reports):
         modes.add(r["mode"])
         if r.get("scenario_hash")!=baseline.get("scenario_hash") or r["manifest"]!=baseline["manifest"]:
             raise ValueError("Traffic fixtures/scene differ")
-        common={k:v for k,v in r["settings"].items() if k!="gate"}
-        if common!={k:v for k,v in baseline["settings"].items() if k!="gate"}:raise ValueError("Guard settings differ")
+        if "estimated" in r["mode"]:
+            if not r["settings"].get("detector_checkpoint_sha256") or not all("rgbd_control" in row for row in r["episodes"]):
+                raise ValueError("Estimated mode lacks detector identity or trace")
+        common={k:v for k,v in r["settings"].items() if k not in ("gate","actor_observation")}
+        if common!={k:v for k,v in baseline["settings"].items() if k not in ("gate","actor_observation")}:raise ValueError("Guard settings differ")
         if r["settings"]["gate"] is not None:
             if learned_settings is None:learned_settings=r["settings"]["gate"]
             if learned_settings!=r["settings"]["gate"]:raise ValueError("Learned checkpoint/calibration settings differ")
@@ -57,7 +68,7 @@ def compare_traffic(reports):
             if row["fixture"]!=fixture[row["seed"]]:raise ValueError("Actor track mismatch")
     report=compare(reports)
     for name,r in reports:report["runs"][name]["traffic"]=metrics(r)
-    report["warnings"].append("Traffic actor is scripted, and analytic scan plus privileged actor state are not deployed sensors. Disc overlap and TTC are diagnostics, not mesh-contact labels.")
+    report["warnings"].append("Traffic actor is scripted. Oracle modes use privileged dynamic state; estimated modes use RGB-D with static analytic map scan and ideal ego pose. Missing tracks are unknown; conditional tracking error is not detection coverage. Disc overlap and TTC are diagnostics, not mesh-contact labels.")
     return report
 
 def main():
