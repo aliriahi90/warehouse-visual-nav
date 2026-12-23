@@ -39,6 +39,7 @@ datasets/
 *.zip
 other/
 data/
+paper/
 
 # Operating system
 .DS_Store
